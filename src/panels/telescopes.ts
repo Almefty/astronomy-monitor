@@ -375,7 +375,7 @@ export const telescopePanel: PanelDefinition<TelescopeData> = {
       h(
         "p",
         { class: "footnote" },
-        `Times are STScI’s plans: Webb runs an event-driven schedule and Hubble’s can change, so actual times may shift. Positions: ${found} found (MAST pointings first, then coordinates in target names, then CDS name lookups)${rejected ? `; ${rejected} rejected because they broke the telescope’s Sun-angle limits` : ""}. Internal calibrations without a sky target (${ok.reduce((n, x) => n + x.internalCount, 0)}) aren’t listed. Schedules used: `,
+        `Times are STScI’s plans: Webb runs an event-driven schedule and Hubble’s can change, so actual times may shift. Positions: ${found} found (MAST pointings first, then coordinates in target names, then MAST’s name lookup)${rejected ? `; ${rejected} rejected because they broke the telescope’s Sun-angle limits` : ""}. Internal calibrations without a sky target (${ok.reduce((n, x) => n + x.internalCount, 0)}) aren’t listed. Schedules used: `,
         ...ok.flatMap((sc) => sc.files.map((f, i) => [i || sc !== ok[0] ? ", " : "", h("a", { href: safeUrl(f.url) ?? "#", target: "_blank", rel: "noopener" }, `${SCOPES[sc.telescope].name} ${f.label.toLowerCase()}`)])),
         ".",
       ),
