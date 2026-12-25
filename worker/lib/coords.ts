@@ -228,7 +228,7 @@ export function positionFromName(name: string): { ra: number; dec: number; appro
 }
 
 /**
- * Turn an STScI target name into something the CDS Sesame resolver understands:
+ * Turn an STScI target name into something MAST's name lookup (SIMBAD, NED) understands:
  * "NGC-855" → "NGC 855", "-KSI01-CMA" → "ksi01 CMa", "GRW+70D5824" → "GRW +70 5824".
  */
 export function resolverName(target: string): string {

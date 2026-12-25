@@ -6,7 +6,7 @@ import { streamCatalog } from "./sources/exoplanets";
 import { fetchCircular, gcnDigests, INTERNAL_GCN_PATH } from "./sources/gcn";
 import { getSource, SOURCES } from "./sources/index";
 import { celestrakObject, INTERNAL_GP_PATH } from "./sources/satellites";
-import { INTERNAL_MAST_PATH, INTERNAL_STSCI_PATH, mastPiece, stsciReport } from "./sources/telescopes";
+import { INTERNAL_MAST_PATH, INTERNAL_NAMES_PATH, INTERNAL_STSCI_PATH, mastPiece, namesPiece, stsciReport } from "./sources/telescopes";
 import type { InternalAnswer } from "./lib/internal";
 
 /** Cache lifetimes (seconds) for the routes that aren't a SourceModule. */
@@ -89,6 +89,7 @@ async function internalRoute(path: string, params: URLSearchParams): Promise<Int
   if (report !== null) return stsciReport(report, new Upstream(), Date.now());
   const mast = rest(INTERNAL_MAST_PATH);
   if (mast !== null) return mastPiece(mast, params, new Upstream());
+  if (path === INTERNAL_NAMES_PATH) return namesPiece(params, new Upstream());
   return null;
 }
 
@@ -157,7 +158,7 @@ export async function handleApi(request: Request, env: Env, loopback?: Loopback)
     // request tries again instead of everyone seeing the degraded result for the full lifetime —
     // except for sources with a `failureMaxAge` (see SourceModule), which cache it briefly.
     if (!cacheable) return json(body, 200, 0);
-    const degraded = upstream.calls.some((c) => !c.ok && !c.recovered) || notices.some((n) => n.level === "warning");
+    const degraded = upstream.calls.some((c) => !c.ok) || notices.some((n) => n.level === "warning");
     if (degraded) {
       const age = Math.min(source.failureMaxAge ?? 0, maxAge);
       return json(body, 200, age, {}, age);

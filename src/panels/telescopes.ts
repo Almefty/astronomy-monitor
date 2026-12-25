@@ -30,6 +30,7 @@ const SOURCE_TEXT: Record<NonNullable<ScheduledObservation["posSource"]>, string
   "mast-planned": "MAST (planned pointing)",
   mast: "MAST (earlier observation of this target)",
   name: "coordinates in the target name",
+  lookup: "MAST name lookup (SIMBAD/NED)",
   sesame: "CDS Sesame name lookup",
 };
 
@@ -309,7 +310,7 @@ export const telescopePanel: PanelDefinition<TelescopeData> = {
   subtitle: "What Webb and Hubble are observing now and over the coming days, from STScI’s published schedules",
   icon: ICONS.telescope,
   span: "span-12",
-  source: { name: "STScI observing schedules · MAST · CDS Sesame", url: "https://www.stsci.edu/jwst/science-execution/observing-schedules" },
+  source: { name: "STScI observing schedules · MAST", url: "https://www.stsci.edu/jwst/science-execution/observing-schedules" },
 
   async load(signal): Promise<PanelResult<TelescopeData>> {
     // One request per telescope, in parallel: each stays light on Worker CPU and fails alone.
