@@ -53,7 +53,7 @@ All data is fetched from the public services below. None of it is redistributed 
 | [GCN Circulars](https://gcn.nasa.gov/circulars) | Cosmic explosions and the circular reader | NASA General Coordinates Network. Circulars are written by the observers who submit them |
 | [JWST](https://www.stsci.edu/jwst/science-execution/observing-schedules) and [HST](https://www.stsci.edu/ftp/observing/weekly_timeline/) observing schedules | Webb and Hubble schedules | Space Telescope Science Institute (STScI) |
 | [MAST](https://mast.stsci.edu/) | Target positions | Mikulski Archive for Space Telescopes, STScI |
-| [Sesame name resolver](https://cds.unistra.fr/cgi-bin/Sesame) | Target positions from catalog names | CDS, Strasbourg Astronomical Observatory, France |
+| [Sesame name resolver](https://cds.unistra.fr/cgi-bin/Sesame) (via CDS's mirrors at [CfA Harvard](https://vizier.cfa.harvard.edu/viz-bin/Sesame) and [IDIA](https://vizier.idia.ac.za/viz-bin/Sesame)) | Target positions from catalog names | CDS, Strasbourg Astronomical Observatory, France |
 | [NASA Exoplanet Archive](https://exoplanetarchive.ipac.caltech.edu/) | Exoplanets | Caltech/IPAC under contract with NASA (Exoplanet Exploration Program) |
 | [Astronomy Picture of the Day](https://apod.nasa.gov/apod/astropix.html) | Picture of the day | Robert Nemiroff and Jerry Bonnell, hosted by NASA |
 | [CelesTrak GP data](https://celestrak.org/NORAD/documentation/gp-data-formats.php) | Spacecraft orbital elements for the "Sky tonight" passes (ISS, Tiangong, Hubble) | Dr. T.S. Kelso, CelesTrak (data from the US Space Force via Space-Track.org) |

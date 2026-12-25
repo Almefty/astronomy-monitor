@@ -1,20 +1,25 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { angularSeparation } from "../shared/astro";
 import { extractPositions, parseErrorRadius, positionFromName, resolverName } from "../worker/lib/coords";
 import {
   bestPosition,
   buildEvents,
   chooseBodies,
+  chunkIds,
   designation,
+  digestCircular,
   groupEvents,
   gwInfo,
   mergePreliminary,
   normalizeCircular,
   parseListHtml,
   parseListJson,
+  statedTimes,
   stripEmail,
   triggerTime,
 } from "../worker/sources/gcn";
+import { canonicalApiPath, handleApi } from "../worker/api";
+import type { Env } from "../worker/lib/env";
 import circulars from "./fixtures/gcn-circulars-sample.json";
 import listing from "./fixtures/gcn-archive-listing.json";
 
@@ -173,7 +178,7 @@ describe("GCN events", () => {
   it("builds events with positions, trigger times and GW details from real circulars", () => {
     const items = (circulars as Raw[]).map((c) => ({ circularId: c.circularId, subject: c.subject }));
     const { events: drafts } = groupEvents(items);
-    const bodies = new Map((circulars as Raw[]).map((c) => [c.circularId, normalizeCircular(c)]));
+    const bodies = new Map((circulars as Raw[]).map((c) => [c.circularId, digestCircular(normalizeCircular(c))]));
     const events = buildEvents(drafts, bodies);
     const g = events.find((e) => e.name === "GRB 261011A")!;
     // Swift's detection circular states BAT (3′), then a UVOT afterglow position (1.1″).
@@ -192,9 +197,9 @@ describe("GCN events", () => {
   });
 
   it("reads trigger times and LVK details", () => {
-    expect(triggerTime("At 13:57:44 UT on 13 Oct 2026, the Fermi GBM triggered", "2026-10-13")).toBe("2026-10-13T13:57:44.000Z");
-    expect(triggerTime("triggered at 2026-10-07T06:47:00 (UTC)", "2026-10-07")).toBe("2026-10-07T06:47:00.000Z");
-    expect(triggerTime("At 13:57:44 UT", null)).toBeNull();
+    expect(triggerTime(statedTimes("At 13:57:44 UT on 13 Oct 2026, the Fermi GBM triggered"), "2026-10-13")).toBe("2026-10-13T13:57:44.000Z");
+    expect(triggerTime(statedTimes("triggered at 2026-10-07T06:47:00 (UTC)"), "2026-10-07")).toBe("2026-10-07T06:47:00.000Z");
+    expect(triggerTime(statedTimes("At 13:57:44 UT"), null)).toBeNull();
     expect(gwInfo(body(42727)).classification).toBe("BBH (>99%)");
   });
 
@@ -229,7 +234,62 @@ describe("GCN refinements", () => {
     const body = "We observed GRB 261011A (Cenko et al., GCN 45896, Swift BAT trigger).\n\nThe afterglow is at RA (J2000) = 01:27:35.34, Dec (J2000) = -21:33:37.9 with an uncertainty of 0.15 arcsec.";
     const items = [{ circularId: 1, subject: "GRB 261011A: SOAR optical afterglow observations" }];
     const { events: drafts } = groupEvents(items);
-    const out = buildEvents(drafts, new Map([[1, normalizeCircular({ circularId: 1, subject: items[0]!.subject, body })]]));
+    const out = buildEvents(drafts, new Map([[1, digestCircular(normalizeCircular({ circularId: 1, subject: items[0]!.subject, body }))]]));
     expect(out[0]!.position!.from).toBe("optical afterglow");
+  });
+});
+
+describe("GCN source end-to-end (mocked network)", () => {
+  const env = { APP_ENV: "production" } as Env;
+  afterEach(() => vi.unstubAllGlobals());
+
+  /** The archive with the sample circulars, all in the last week; `broken` IDs answer HTTP 500. */
+  function stub(broken: number[] = []) {
+    const asked: number[] = [];
+    vi.stubGlobal("fetch", async (input: string | URL | Request) => {
+      const url = String(input instanceof Request ? input.url : input);
+      const id = Number(/circulars\/(\d+)\.json/.exec(url)?.[1]);
+      if (!id) return Response.json({ items: (circulars as Raw[]).map((c) => ({ circularId: c.circularId, subject: c.subject })), totalPages: 1, totalItems: circulars.length });
+      asked.push(id);
+      return broken.includes(id) ? new Response("down", { status: 500 }) : Response.json(byId.get(id));
+    });
+    vi.useFakeTimers({ now: new Date("2026-10-14T00:00:00Z"), toFake: ["Date"] });
+    return asked;
+  }
+  afterEach(() => vi.useRealTimers());
+  const get = () => handleApi(new Request("https://example.test/api/sources/gcn?days=14"), env);
+
+  it("reads the circulars in chunks and gives the same events as reading them at once", async () => {
+    const asked = stub();
+    const res = await get();
+    const body = (await res.json()) as { data: { bodiesRead: number; events: { name: string; position: { from: string } | null }[] }; upstream: unknown[] };
+    expect(res.headers.get("cache-control")).toBe("public, max-age=300");
+    expect(new Set(asked).size).toBe(asked.length);
+    expect(body.data.bodiesRead).toBe(asked.length);
+    expect(body.upstream.length).toBe(asked.length + 1); // the list + every circular, as before
+    expect(body.data.events.find((e) => e.name === "GRB 261011A")!.position!.from).toBe("Swift-UVOT");
+  });
+
+  it("says when a circular couldn't be read and caches neither the chunk nor the answer", async () => {
+    stub([45896]);
+    const res = await get();
+    const body = (await res.json()) as { notices: { text: string }[] };
+    expect(body.notices[0]!.text).toMatch(/^1 circular could not be read/);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    const chunk = await handleApi(new Request("https://example.test/api/internal/gcn/45896,45935"), env);
+    expect(chunk.headers.get("cache-control")).toBe("no-store");
+    const good = await handleApi(new Request("https://example.test/api/internal/gcn/45935"), env);
+    expect(good.headers.get("cache-control")).toBe("public, max-age=21600");
+  });
+
+  it("keeps chunks few and stable, and never forwards the internal route", async () => {
+    const ids = Array.from({ length: 40 }, (_, i) => 46482 + i * 3);
+    const chunks = chunkIds(ids);
+    expect(chunks.length).toBeLessThanOrEqual(6);
+    expect(chunks.flat()).toEqual(ids);
+    expect(chunkIds([...ids, 46602]).slice(0, -1)).toEqual(chunks.slice(0, -1)); // only the newest chunk changes
+    expect(chunkIds([])).toEqual([]);
+    expect(canonicalApiPath(new URL("https://example.test/api/internal/gcn/45935"))).toBeNull();
+    expect((await handleApi(new Request("https://example.test/api/internal/gcn/abc"), env)).status).toBe(404);
   });
 });

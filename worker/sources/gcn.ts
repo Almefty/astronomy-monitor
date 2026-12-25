@@ -1,6 +1,7 @@
 import type { GcnCircular, GcnData, GcnEvent, GcnEventType, GcnPosition } from "../../shared/contract";
 import { angularSeparation } from "../../shared/astro";
 import { extractPositions } from "../lib/coords";
+import { answerInternal, viaInternal, type InternalAnswer } from "../lib/internal";
 import { SourceError, type Upstream } from "../lib/upstream";
 import { intParam, readParams } from "../lib/params";
 import { addDays, isoDate } from "../lib/util";
@@ -21,6 +22,17 @@ export const GCN_BASE = "https://gcn.nasa.gov";
 const LIST_LIMIT = 100;
 const MAX_PAGES = 5;
 const BODY_BUDGET = 40;
+/** Upstream and internal requests one visit may cause (the free plan allows 50; one is kept spare). */
+const REQUEST_BUDGET = 49;
+
+/**
+ * Reading 40 circulars takes ~20 ms of CPU, twice the free plan's limit per request, so the texts are read in up to
+ * MAX_CHUNKS internal requests, `/api/internal/gcn/<id>,<id>,…`. Circulars are final once posted, so each chunk is
+ * cached for hours, and a new circular only makes its own chunk be read again.
+ */
+export const INTERNAL_GCN_PATH = "/api/internal/gcn";
+const MAX_CHUNKS = 6;
+const DIGEST_MAX_AGE = 6 * 3600;
 
 interface ListItem {
   circularId: number;
@@ -191,15 +203,25 @@ interface RawCircular {
   body?: string;
 }
 
-/** Trigger time stated in a circular for an event on `date` (YYYY-MM-DD). */
-export function triggerTime(body: string, date: string | null): string | null {
-  if (!date) return null;
+/** The first full date-time and the first bare UT time in a circular (which one counts depends on the event's date). */
+export interface StatedTimes {
+  iso: string | null;
+  ut: string | null;
+}
+
+export function statedTimes(body: string): StatedTimes {
   const t = body.replace(/\s+/g, " ");
   const iso = /(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2}(?:\.\d+)?)/.exec(t);
-  const cand: string[] = [];
-  if (iso) cand.push(`${iso[1]}T${iso[2]}Z`);
   const ut = /\b(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?\s*(?:UT|UTC)\b/.exec(t);
-  if (ut) cand.push(`${date}T${ut[1]}:${ut[2]}:${ut[3]}Z`);
+  return { iso: iso ? `${iso[1]}T${iso[2]}Z` : null, ut: ut ? `${ut[1]}:${ut[2]}:${ut[3]}Z` : null };
+}
+
+/** Trigger time of an event on `date` (YYYY-MM-DD) from the times a circular states. */
+export function triggerTime(times: StatedTimes, date: string | null): string | null {
+  if (!date) return null;
+  const cand: string[] = [];
+  if (times.iso) cand.push(times.iso);
+  if (times.ut) cand.push(`${date}T${times.ut}`);
   for (const c of cand) {
     const d = new Date(c);
     if (!Number.isNaN(d.getTime()) && Math.abs(d.getTime() - new Date(`${date}T12:00:00Z`).getTime()) <= 36 * 3600_000) return d.toISOString();
@@ -303,6 +325,65 @@ export async function fetchCircular(upstream: Upstream, id: number): Promise<Gcn
 }
 
 /* ------------------------------------------------------------------ */
+/* Digests: what the event list needs from one circular                 */
+/* ------------------------------------------------------------------ */
+
+export interface CircularDigest {
+  id: number;
+  subject: string;
+  createdOn: string | null;
+  times: StatedTimes;
+  positions: GcnPosition[];
+  gw: { areaDeg2: number | null; classification: string | null } | null;
+}
+
+export function digestCircular(c: GcnCircular): CircularDigest {
+  // GW localizations are probability sky maps, not points: area and class instead of positions.
+  const gw = designation(c.subject)?.type === "gw" ? gwInfo(c.body) : null;
+  // Instrument names in a mission's own circular identify the position (BAT/XRT/UVOT);
+  // in a ground-based follow-up they are just citations, so label by the subject.
+  const mission = MISSION_SUBJECT.test(c.subject);
+  // Every position with a stated error (Swift reports BAT, XRT and UVOT in one circular),
+  // plus the first one without; bestPosition() then discards inconsistent ones.
+  const positions = (gw ? [] : extractPositions(c.body))
+    .filter((p, i) => p.errDeg !== null || i === 0)
+    .map((p) => ({ ra: round(p.ra, 5), dec: round(p.dec, 5), errDeg: p.errDeg, circularId: c.id, from: (mission && p.instrument) || positionOrigin(c.subject) }));
+  return { id: c.id, subject: c.subject, createdOn: c.createdOn, times: statedTimes(c.body), positions, gw };
+}
+
+/** The internal route's answer: digests of the listed circulars ("46600,46598"); unreadable ones are left out. */
+export async function gcnDigests(list: string, upstream: Upstream): Promise<InternalAnswer | null> {
+  if (!/^\d{1,7}(?:,\d{1,7}){0,39}$/.test(list)) return null;
+  return answerInternal("gcn", upstream, DIGEST_MAX_AGE, async () => {
+    const settled = await Promise.allSettled(list.split(",").map(async (id) => {
+      try {
+        return digestCircular(await fetchCircular(upstream, Number(id)));
+      } catch (err) {
+        // An answer that isn't a circular counts as a failed call too, so the chunk isn't cached without it.
+        for (const c of upstream.calls) if (c.name === `GCN Circular ${Number(id)}`) c.ok = false;
+        throw err;
+      }
+    }));
+    return settled.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+  });
+}
+
+/**
+ * Split circular IDs into at most MAX_CHUNKS lists by fixed ID ranges (16, 32, 64, … wide), so a chunk's URL, its
+ * cache key, stays the same when newer circulars arrive.
+ */
+export function chunkIds(ids: number[]): number[][] {
+  for (let width = 16; ; width *= 2) {
+    const blocks = new Map<number, number[]>();
+    for (const id of [...ids].sort((a, b) => a - b)) {
+      const k = Math.floor(id / width);
+      blocks.set(k, [...(blocks.get(k) ?? []), id]);
+    }
+    if (blocks.size <= MAX_CHUNKS) return [...blocks.values()];
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Assemble                                                             */
 /* ------------------------------------------------------------------ */
 
@@ -330,45 +411,34 @@ export function mergePreliminary(events: GcnEvent[]): GcnEvent[] {
   return out;
 }
 
-export function buildEvents(drafts: EventDraft[], bodies: Map<number, GcnCircular>): GcnEvent[] {
+export function buildEvents(drafts: EventDraft[], digests: Map<number, CircularDigest>): GcnEvent[] {
   const built = drafts
     .map((ev) => {
       const read = ev.items
-        .map((it) => bodies.get(it.circularId))
-        .filter((c): c is GcnCircular => !!c)
+        .map((it) => digests.get(it.circularId))
+        .filter((c): c is CircularDigest => !!c)
         .sort((a, b) => positionScore(b.subject, ev.type) - positionScore(a.subject, ev.type));
       const cands: GcnPosition[] = [];
       let trig: string | null = null;
       let gw: GcnEvent["gw"] = null;
-      for (const c of [...read].sort((a, b) => a.id - b.id)) trig ??= triggerTime(c.body, ev.date);
+      for (const c of [...read].sort((a, b) => a.id - b.id)) trig ??= triggerTime(c.times, ev.date);
       if (ev.type === "gw") {
-        // GW localizations are probability sky maps, not points: report area and class instead.
         let area: number | null = null, cls: string | null = null;
         for (const c of [...read].sort((a, b) => a.id - b.id)) {
-          const g = gwInfo(c.body);
-          area = g.areaDeg2 ?? area;
-          cls = g.classification ?? cls;
+          area = c.gw?.areaDeg2 ?? area;
+          cls = c.gw?.classification ?? cls;
         }
         gw = { areaDeg2: area, classification: cls, skymapUrl: `https://gracedb.ligo.org/superevents/${encodeURIComponent(ev.name)}/view/` };
       } else {
         for (const c of read) {
           // Neutrinos: only the detector team's own circulars (others discuss nearby sources).
           if (ev.type === "neutrino" && positionScore(c.subject, "neutrino") < 9) continue;
-          // Every position with a stated error (Swift reports BAT, XRT and UVOT in one circular),
-          // plus the first one without; bestPosition() then discards inconsistent ones.
-          const found = extractPositions(c.body);
-          const use = found.filter((p, i) => p.errDeg !== null || i === 0);
-          // Instrument names in a mission's own circular identify the position (BAT/XRT/UVOT);
-          // in a ground-based follow-up they are just citations, so label by the subject.
-          const mission = MISSION_SUBJECT.test(c.subject);
-          for (const p of use) {
-            cands.push({ ra: round(p.ra, 5), dec: round(p.dec, 5), errDeg: p.errDeg, circularId: c.id, from: (mission && p.instrument) || positionOrigin(c.subject) });
-          }
+          cands.push(...c.positions);
         }
       }
       const circulars = [...ev.items]
         .sort((a, b) => b.circularId - a.circularId)
-        .map((it) => ({ id: it.circularId, subject: it.subject, createdOn: bodies.get(it.circularId)?.createdOn ?? null }));
+        .map((it) => ({ id: it.circularId, subject: it.subject, createdOn: digests.get(it.circularId)?.createdOn ?? null }));
       return {
         name: ev.name,
         type: ev.type,
@@ -397,7 +467,7 @@ export const gcnSource: SourceModule<"gcn"> = {
   docsUrl: "https://gcn.nasa.gov/circulars",
   maxAge: 300, // ~130 circulars a week; live mode polls every 10 min
   params: PARAMS,
-  async load({ upstream, params, now, notices }) {
+  async load({ upstream, params, now, notices, internal }) {
     const { days } = readParams(PARAMS, params);
     const start = addDays(now, -days);
     const { items, total } = await loadList(upstream, isoDate(start));
@@ -405,14 +475,13 @@ export const gcnSource: SourceModule<"gcn"> = {
     // Events older than the window (follow-ups of old bursts) are kept only if dated in it.
     const startDay = isoDate(addDays(start, -1));
     const inWindow = drafts.filter((d) => !d.date || d.date >= startDay);
-    const ids = chooseBodies(inWindow, BODY_BUDGET);
-    const bodies = new Map<number, GcnCircular>();
-    const settled = await Promise.allSettled(ids.map((id) => fetchCircular(upstream, id)));
-    let failed = 0;
-    for (const r of settled) {
-      if (r.status === "fulfilled") bodies.set(r.value.id, r.value);
-      else failed++;
-    }
+    const ids = chooseBodies(inWindow, Math.min(BODY_BUDGET, REQUEST_BUDGET - upstream.calls.length - MAX_CHUNKS));
+    const digests = new Map<number, CircularDigest>();
+    const chunks = await Promise.allSettled(
+      chunkIds(ids).map((chunk) => viaInternal<CircularDigest[]>(internal, upstream, `GCN Circulars ${chunk[0]}–${chunk[chunk.length - 1]}`, `${INTERNAL_GCN_PATH}/${chunk.join(",")}`)),
+    );
+    for (const r of chunks) if (r.status === "fulfilled") for (const d of r.value) digests.set(d.id, d);
+    const failed = ids.length - digests.size;
     if (ids.length && failed === ids.length) {
       notices.push({ level: "warning", text: "The circular texts could not be read, so positions are missing. The event list itself is complete." });
     } else if (failed) {
@@ -422,8 +491,8 @@ export const gcnSource: SourceModule<"gcn"> = {
       days,
       windowStart: start.toISOString(),
       totalCirculars: total,
-      bodiesRead: bodies.size,
-      events: buildEvents(inWindow, bodies),
+      bodiesRead: digests.size,
+      events: buildEvents(inWindow, digests),
     } satisfies GcnData;
   },
 };

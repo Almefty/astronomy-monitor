@@ -16,7 +16,8 @@ export interface SourceContext {
   /**
    * GET one of this Worker's internal `/api/internal/...` routes through the cached `Api` entrypoint
    * (Workers Cache in production; a direct call in tests and without a loopback). Used by `satellites`
-   * to keep a per-object copy that survives CelesTrak errors (`stale-if-error`).
+   * to keep a per-object copy that survives CelesTrak errors (`stale-if-error`), and by `gcn` and `telescopes`
+   * to split parsing into requests with their own CPU budget and cache entry (see lib/internal.ts).
    */
   internal(path: string): Promise<Response>;
 }

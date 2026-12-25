@@ -24,7 +24,12 @@ commands) and `TASKS.md` (state, known issues, lessons) first.
   see `worker/sources/satellites.ts`). Don't add it elsewhere.
   A new query parameter must be declared in the source's `params` spec, or it is dropped from the URL.
 - Keep the Worker within the free plan's **10 ms CPU per request**: stream large payloads through
-  unparsed (see the exoplanet catalog), and stop parsing once you have what you need.
+  unparsed (see the exoplanet catalog), and stop parsing once you have what you need. Heavier parsing is split into
+  internal requests (`/api/internal/...`, `worker/lib/internal.ts`), each with its own CPU budget and cache entry:
+  GCN circular texts, the STScI reports and MAST. Never forward these paths from the front Worker, and keep
+  upstream + internal requests per visit under 50. Check CPU in the Worker's logs, cold: benchmarks run warm.
+- **Failed calls and caching:** an answer with a failed upstream call isn't cached, except when another server gave the
+  same answer (`UpstreamCall.recovered`, the Sesame mirrors): then nothing is missing and it is cached normally.
 - **`NASA_API_KEY` is a Worker secret.** Never put it in frontend code, Git, logs, commit messages or
   chat, and never ask the maintainer to paste it. Locally it lives in `.dev.vars` (gitignored); without it
   the app falls back to `DEMO_KEY` and shows a notice. Upstream URLs are redacted (`api_key=***`).

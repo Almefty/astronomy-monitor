@@ -17,6 +17,8 @@ export interface UpstreamCall {
   ok: boolean;
   status: number | null;
   ms: number;
+  /** This call failed, but another server gave the same answer, so nothing is missing from the result. */
+  recovered?: boolean;
 }
 
 export interface Notice {

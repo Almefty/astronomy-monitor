@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { angularSeparation, formatDec, formatRa, smallCircle, sunPosition } from "../shared/astro";
+import { canonicalApiPath, handleApi } from "../worker/api";
+import type { Env } from "../worker/lib/env";
 import { Upstream } from "../worker/lib/upstream";
 import { classFlux, goesSource, parseFlare, parseFlux } from "../worker/sources/goes";
 import {
@@ -165,7 +167,7 @@ describe("telescope source end-to-end (mocked network)", () => {
       if (url.includes("sesame")) return new Response("");
       return new Response("nope", { status: 404 });
     });
-    const data = await telescopeSource.load({ env: {} as never, upstream: new Upstream(), params: new URLSearchParams(), now: new Date("2026-10-14T00:00:00Z"), notices: [], noCache: () => {}, cacheFor: () => {}, internal: () => Promise.reject(new Error("no internal routes")) });
+    const data = await telescopeSource.load({ env: {} as never, upstream: new Upstream(), params: new URLSearchParams(), now: new Date("2026-10-14T00:00:00Z"), notices: [], noCache: () => {}, cacheFor: () => {}, internal: (path) => handleApi(new Request(`https://example.test${path}`), {} as Env) });
     const [jwst, hst] = data.schedules;
     expect(jwst!.error).toBeNull();
     const kepler = jwst!.observations.find((o) => o.target === "Kepler-89")!;
@@ -174,6 +176,80 @@ describe("telescope source end-to-end (mocked network)", () => {
     expect(named).toMatchObject({ posSource: "name", posApprox: true });
     expect(hst!.error?.kind).toBe("format");
     expect(hst!.observations).toEqual([]);
+  });
+});
+
+describe("telescope source through the API (mocked network)", () => {
+  const env = { APP_ENV: "production" } as Env;
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  /** STScI and MAST work (MAST knows nothing); `sesame` answers per server host. */
+  function stub(sesame: (host: string, names: string[]) => Response, mast: () => Response = () => Response.json({ data: [] })): string[] {
+    const asked: string[] = [];
+    vi.useFakeTimers({ now: new Date("2026-10-12T02:00:00Z"), toFake: ["Date"] });
+    vi.stubGlobal("fetch", async (input: string | URL | Request) => {
+      const url = new URL(String(input instanceof Request ? input.url : input));
+      if (url.pathname.includes("nph-sesame")) {
+        asked.push(url.host);
+        return sesame(url.host, url.search.slice(1).split("&").map(decodeURIComponent));
+      }
+      if (url.host === "mast.stsci.edu") return mast();
+      if (url.pathname.endsWith("/weekly_timeline/")) return new Response('<a href="timeline_10_12_26">');
+      if (url.pathname.endsWith("timeline_10_12_26")) return new Response(HST.replace("DARK    ", "NGC-5135")); // a catalog name to look up
+      return new Response("nope", { status: 404 });
+    });
+    return asked;
+  }
+  const answer = (names: string[]) => new Response(names.map((n, i) => `# ${n}\t#Q${i}\n%J 330.5 +10.25 = x\n`).join(""));
+  const get = async () => {
+    const res = await handleApi(new Request("https://example.test/api/sources/telescopes?telescope=HST"), env);
+    const body = (await res.json()) as { data: { schedules: { error: unknown; observations: { posSource: string | null }[] }[] }; upstream: { name: string; ok: boolean; recovered?: boolean }[] };
+    return { cc: res.headers.get("cache-control"), sched: body.data.schedules[0]!, upstream: body.upstream };
+  };
+
+  it("resolves names with the first Sesame server that answers and caches the complete result", async () => {
+    const asked = stub((_, names) => answer(names));
+    const r = await get();
+    expect(asked).toEqual(["vizier.cfa.harvard.edu"]);
+    expect(r.sched.error).toBeNull();
+    expect(r.sched.observations.some((o) => o.posSource === "sesame")).toBe(true);
+    expect(r.cc).toBe("public, max-age=3600");
+  });
+
+  it("falls back to the next server after an error or a page that isn't a Sesame answer, still cached", async () => {
+    for (const bad of [() => new Response("tls", { status: 525 }), () => new Response("<html>Maintenance</html>")]) {
+      const asked = stub((host, names) => (host.includes("harvard") ? bad() : answer(names)));
+      const r = await get();
+      expect(asked).toEqual(["vizier.cfa.harvard.edu", "vizier.idia.ac.za"]);
+      expect(r.sched.observations.some((o) => o.posSource === "sesame")).toBe(true);
+      expect(r.upstream.find((c) => c.name.includes("Harvard"))).toMatchObject({ ok: false, recovered: true });
+      expect(r.cc).toBe("public, max-age=3600");
+    }
+  });
+
+  it("isn't cached when no Sesame server or MAST answers, but still lists the schedule", async () => {
+    const asked = stub(() => new Response("down", { status: 503 }));
+    let r = await get();
+    expect(asked.length).toBe(3);
+    expect(r.sched.observations.length).toBeGreaterThan(0);
+    expect(r.cc).toBe("no-store");
+    stub((_, names) => answer(names), () => Response.json({ status: "ERROR" })); // HTTP 200, unusable
+    r = await get();
+    expect(r.sched.observations.length).toBeGreaterThan(0);
+    expect(r.cc).toBe("no-store");
+  });
+
+  it("answers internal routes only for well-formed names and never forwards them", async () => {
+    stub(() => new Response(""));
+    for (const p of ["stsci/hst/../../x", "stsci/hst/timeline_1", "stsci/jwst/x.txt", "mast/HST", "mast/XMM?p=1&t=A"]) {
+      expect((await handleApi(new Request(`https://example.test/api/internal/${p}`), env)).status).toBe(404);
+    }
+    const ok = await handleApi(new Request("https://example.test/api/internal/stsci/hst/timeline_10_12_26"), env);
+    expect(ok.headers.get("cache-control")).toBe("public, max-age=3600");
+    expect(canonicalApiPath(new URL("https://example.test/api/internal/stsci/hst/timeline_10_12_26"))).toBeNull();
   });
 });
 

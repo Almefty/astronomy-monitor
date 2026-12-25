@@ -3,9 +3,11 @@ import { appEnv, nasaKey, type Env } from "./lib/env";
 import { canonicalQuery } from "./lib/params";
 import { SourceError, Upstream } from "./lib/upstream";
 import { streamCatalog } from "./sources/exoplanets";
-import { fetchCircular } from "./sources/gcn";
+import { fetchCircular, gcnDigests, INTERNAL_GCN_PATH } from "./sources/gcn";
 import { getSource, SOURCES } from "./sources/index";
 import { celestrakObject, INTERNAL_GP_PATH } from "./sources/satellites";
+import { INTERNAL_MAST_PATH, INTERNAL_STSCI_PATH, mastPiece, stsciReport } from "./sources/telescopes";
+import type { InternalAnswer } from "./lib/internal";
 
 /** Cache lifetimes (seconds) for the routes that aren't a SourceModule. */
 export const MAX_AGE = {
@@ -76,6 +78,20 @@ export function canonicalApiPath(url: URL): string | null {
 /** Fetches an internal route through the cached `Api` entrypoint (production) or directly (tests). */
 export type Loopback = (request: Request) => Promise<Response>;
 
+/** The internal route for `path`, or null if there is none. */
+async function internalRoute(path: string, params: URLSearchParams): Promise<InternalAnswer | null> {
+  const rest = (prefix: string) => (path.startsWith(`${prefix}/`) ? path.slice(prefix.length + 1) : null);
+  const gp = rest(INTERNAL_GP_PATH);
+  if (gp !== null) return celestrakObject(gp, new Upstream());
+  const circulars = rest(INTERNAL_GCN_PATH);
+  if (circulars !== null) return gcnDigests(circulars, new Upstream());
+  const report = rest(INTERNAL_STSCI_PATH);
+  if (report !== null) return stsciReport(report, new Upstream(), Date.now());
+  const mast = rest(INTERNAL_MAST_PATH);
+  if (mast !== null) return mastPiece(mast, params, new Upstream());
+  return null;
+}
+
 export async function handleApi(request: Request, env: Env, loopback?: Loopback): Promise<Response> {
   const url = new URL(request.url);
   if (request.method !== "GET" && request.method !== "HEAD") return json({ error: "Method not allowed" }, 405);
@@ -83,11 +99,10 @@ export async function handleApi(request: Request, env: Env, loopback?: Loopback)
   const self: Loopback = loopback ?? ((req) => handleApi(req, env));
 
   // Internal routes: reachable only through the loopback (canonicalApiPath never forwards them).
-  if (path.startsWith(`${INTERNAL_GP_PATH}/`)) {
-    const { status, body, cacheControl: cc } = await celestrakObject(path.slice(INTERNAL_GP_PATH.length + 1), new Upstream());
-    return json(body, status, 0, { "cache-control": cc });
+  if (path.startsWith("/api/internal/")) {
+    const answer = await internalRoute(path, url.searchParams);
+    return answer ? json(answer.body, answer.status, 0, { "cache-control": answer.cacheControl }) : json({ error: "Not found" }, 404);
   }
-  if (path.startsWith("/api/internal/")) return json({ error: "Not found" }, 404);
 
   if (path === "/api/status") {
     const body: StatusResponse = {
@@ -142,7 +157,7 @@ export async function handleApi(request: Request, env: Env, loopback?: Loopback)
     // request tries again instead of everyone seeing the degraded result for the full lifetime —
     // except for sources with a `failureMaxAge` (see SourceModule), which cache it briefly.
     if (!cacheable) return json(body, 200, 0);
-    const degraded = upstream.calls.some((c) => !c.ok) || notices.some((n) => n.level === "warning");
+    const degraded = upstream.calls.some((c) => !c.ok && !c.recovered) || notices.some((n) => n.level === "warning");
     if (degraded) {
       const age = Math.min(source.failureMaxAge ?? 0, maxAge);
       return json(body, 200, age, {}, age);
