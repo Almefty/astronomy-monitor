@@ -30,6 +30,7 @@ const SOURCE_TEXT: Record<NonNullable<ScheduledObservation["posSource"]>, string
   "mast-planned": "MAST (planned pointing)",
   mast: "MAST (earlier observation of this target)",
   name: "coordinates in the target name",
+  lookup: "MAST name lookup (SIMBAD/NED)",
   sesame: "CDS Sesame name lookup",
 };
 
@@ -309,7 +310,7 @@ export const telescopePanel: PanelDefinition<TelescopeData> = {
   subtitle: "What Webb and Hubble are observing now and over the coming days, from STScI’s published schedules",
   icon: ICONS.telescope,
   span: "span-12",
-  source: { name: "STScI observing schedules · MAST · CDS Sesame", url: "https://www.stsci.edu/jwst/science-execution/observing-schedules" },
+  source: { name: "STScI observing schedules · MAST", url: "https://www.stsci.edu/jwst/science-execution/observing-schedules" },
 
   async load(signal): Promise<PanelResult<TelescopeData>> {
     // One request per telescope, in parallel: each stays light on Worker CPU and fails alone.
@@ -374,7 +375,7 @@ export const telescopePanel: PanelDefinition<TelescopeData> = {
       h(
         "p",
         { class: "footnote" },
-        `Times are STScI’s plans: Webb runs an event-driven schedule and Hubble’s can change, so actual times may shift. Positions: ${found} found (MAST pointings first, then coordinates in target names, then CDS name lookups)${rejected ? `; ${rejected} rejected because they broke the telescope’s Sun-angle limits` : ""}. Internal calibrations without a sky target (${ok.reduce((n, x) => n + x.internalCount, 0)}) aren’t listed. Schedules used: `,
+        `Times are STScI’s plans: Webb runs an event-driven schedule and Hubble’s can change, so actual times may shift. Positions: ${found} found (MAST pointings first, then coordinates in target names, then MAST’s name lookup)${rejected ? `; ${rejected} rejected because they broke the telescope’s Sun-angle limits` : ""}. Internal calibrations without a sky target (${ok.reduce((n, x) => n + x.internalCount, 0)}) aren’t listed. Schedules used: `,
         ...ok.flatMap((sc) => sc.files.map((f, i) => [i || sc !== ok[0] ? ", " : "", h("a", { href: safeUrl(f.url) ?? "#", target: "_blank", rel: "noopener" }, `${SCOPES[sc.telescope].name} ${f.label.toLowerCase()}`)])),
         ".",
       ),

@@ -228,7 +228,7 @@ export function positionFromName(name: string): { ra: number; dec: number; appro
 }
 
 /**
- * Turn an STScI target name into something the CDS Sesame resolver understands:
+ * Turn an STScI target name into something MAST's name lookup (SIMBAD, NED) understands:
  * "NGC-855" → "NGC 855", "-KSI01-CMA" → "ksi01 CMa", "GRW+70D5824" → "GRW +70 5824".
  */
 export function resolverName(target: string): string {
@@ -238,7 +238,8 @@ export function resolverName(target: string): string {
     const parts = n.slice(1).split("-");
     if (parts.length === 2) return `${parts[0]!.toLowerCase()} ${parts[1]!.charAt(0)}${parts[1]!.slice(1).toLowerCase()}`;
   }
-  n = n.replace(/^(NGC|IC|UGC|UGCA|PGC|ESO|HD|HIP|HR|GJ|LHS|WD|M|MESSIER|ABELL|TYC|BD|CD|LP|G|PSR|SN)-/i, "$1 ");
+  n = n.replace(/^([A-Z]{3})-([A-Z]{3})$/, "$1 $2"); // "TAU-CMA"
+  n = n.replace(/^(NGC|IC|UGC|UGCA|PGC|ESO|HD|HIP|HR|GJ|LHS|WD|M|MESSIER|ABELL|TYC|BD|CD|LP|G|PSR|SN|POX)-/i, "$1 ");
   n = n.replace(/^(BD|GRW|CD)([+-]\d{2})D(\d+)/i, "$1 $2 $3");
   return n;
 }

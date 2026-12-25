@@ -435,7 +435,8 @@ export interface GcnCircular {
 
 export type TelescopeId = "JWST" | "HST";
 
-export type PositionSource = "mast-planned" | "mast" | "name" | "sesame";
+/** "sesame" only occurs in results saved in a browser before 2026-12-25 (see worker/sources/telescopes.ts). */
+export type PositionSource = "mast-planned" | "mast" | "name" | "lookup" | "sesame";
 
 export interface ScheduledObservation {
   /** JWST visit id ("13006:8:1") or HST scheduling unit ("18061 54"). */

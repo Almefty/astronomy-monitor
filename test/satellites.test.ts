@@ -1,5 +1,5 @@
 import { json2satrec, jday, propagate, sgp4, shadowFraction, sunPos, twoline2satrec, SatRecError } from "satellite.js";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ApiErrorBody, Envelope, SatelliteElements, SatellitesData } from "../shared/contract";
 import { compassPoint, nightEvents, nightWindow, skyPosition, sunVectorOfDate, type Observer } from "../shared/sky";
 import {
@@ -53,6 +53,10 @@ function skyAngle(alt1: number, az1: number, alt2: number, az2: number): number 
 describe("CelesTrak elements (Worker)", () => {
   const env = { APP_ENV: "production" } as Env;
   const get = () => handleApi(new Request("https://example.test/api/sources/satellites"), env);
+  // The fixture's elements are from 1 Nov 2026: on the real clock they count as stale (STALE_AFTER_DAYS) a week later.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.UTC(2026, 10, 1, 6) });
+  });
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.useRealTimers();
@@ -126,10 +130,10 @@ describe("CelesTrak elements (Worker)", () => {
       events.push(`end ${id}`);
       return Response.json(OMM[id]);
     });
-    const t0 = Date.now();
+    const t0 = performance.now();
     const res = await get();
     expect(res.status).toBe(200);
-    expect(Date.now() - t0).toBeLessThan(110); // ~40 ms in parallel, ≥ 120 ms in a row
+    expect(performance.now() - t0).toBeLessThan(110); // ~40 ms in parallel, ≥ 120 ms in a row
     expect(events.slice(0, 3)).toEqual(["start 25544", "start 48274", "start 20580"]);
     const body = (await res.json()) as Envelope<SatellitesData>;
     // Results keep the list order whatever order the answers arrive in.

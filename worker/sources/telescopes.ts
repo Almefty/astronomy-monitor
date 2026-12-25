@@ -1,6 +1,7 @@
 import type { PositionSource, ScheduledObservation, TelescopeData, TelescopeId, TelescopeSchedule } from "../../shared/contract";
 import { angularSeparation, sunPosition } from "../../shared/astro";
 import { positionFromName, resolverName } from "../lib/coords";
+import { answerInternal, viaInternal, type InternalAnswer } from "../lib/internal";
 import { SourceError, type Upstream } from "../lib/upstream";
 import { oneOf, readParams } from "../lib/params";
 import { addDays } from "../lib/util";
@@ -16,7 +17,8 @@ import type { SourceModule } from "./types";
  *   1. MAST (the STScI archive): planned JWST observations carry their pointing; for Hubble,
  *      earlier observations of the same target in the same program;
  *   2. coordinates encoded in the target name ("J095236+405249");
- *   3. the CDS Sesame name resolver for catalog names ("NGC 855", "TOI-1774").
+ *   3. MAST's name lookup (SIMBAD, then NED) for catalog names ("NGC 855", "TOI-1774"). It replaced CDS's Sesame,
+ *      down since a security incident in Strasbourg (2026-12) and slow on its mirrors.
  * Every position is then checked against the telescope's Sun-angle limits at the time of the
  * observation; impossible ones are dropped.
  */
@@ -24,7 +26,20 @@ export const JWST_INDEX = "https://www.stsci.edu/jwst/science-execution/observin
 const JWST_FILES = "https://www.stsci.edu/files/live/sites/www/files/home/jwst/science-execution/observing-schedules/_documents/";
 export const HST_DIR = "https://www.stsci.edu/ftp/observing/weekly_timeline/";
 const MAST_API = "https://mast.stsci.edu/api/v0/invoke";
-const SESAME = "https://cds.unistra.fr/cgi-bin/nph-sesame/-o/SNV";
+/**
+ * Parsing two weekly reports and MAST's answer in one request took ~20 ms of CPU, twice the free plan's limit, so
+ * each runs as an internal request with its own CPU budget and cache entry (see lib/internal.ts).
+ */
+export const INTERNAL_STSCI_PATH = "/api/internal/stsci";
+export const INTERNAL_MAST_PATH = "/api/internal/mast";
+export const INTERNAL_NAMES_PATH = "/api/internal/names";
+const REPORT_MAX_AGE = 3600;
+/** Positions of scheduled targets don't change; the key is the exact list of programs and targets. */
+const MAST_MAX_AGE = 6 * 3600;
+/** Catalog positions don't change; a day lets a name unknown today (a new supernova) be found later. */
+const NAMES_MAX_AGE = 24 * 3600;
+/** Names are looked up in at most this many internal requests (a Worker request may start 32 others). */
+const NAME_BUCKETS = 20;
 
 const HOUR = 3600_000;
 const DAY = 24 * HOUR;
@@ -129,10 +144,12 @@ export function parseJwst(text: string): ParsedRow[] {
 
 /** "timeline_10_12_26" → 2026-10-12. Newest first. */
 export function hstTimelines(dirHtml: string): { date: string; url: string; name: string }[] {
+  // The listing holds years of files, last modified first: the first dozen weeks are plenty (saves CPU).
   const seen = new Map<string, string>();
   for (const m of dirHtml.matchAll(/href="(timeline_(\d{2})_(\d{2})_(\d{2}))"/g)) {
     const [, name, mm, dd, yy] = m as unknown as string[];
     seen.set(`20${yy}-${mm}-${dd}`, name!);
+    if (seen.size >= 12) break;
   }
   return [...seen.entries()].map(([date, name]) => ({ date, name, url: HST_DIR + name })).sort((a, b) => b.date.localeCompare(a.date));
 }
@@ -272,10 +289,7 @@ export function mastPositions(raw: unknown): Map<string, Pos> {
   return out;
 }
 
-async function queryMast(upstream: Upstream, telescope: TelescopeId, rows: ParsedRow[]): Promise<Map<string, Pos>> {
-  const programs = [...new Set(rows.map((r) => r.program))];
-  const targets = [...new Set(rows.map((r) => r.target))];
-  if (!programs.length) return new Map();
+async function queryMast(upstream: Upstream, telescope: TelescopeId, programs: string[], targets: string[]): Promise<Map<string, Pos>> {
   const filters: { paramName: string; values: unknown[] }[] = [
     { paramName: "obs_collection", values: [telescope] },
     { paramName: "proposal_id", values: programs },
@@ -288,35 +302,82 @@ async function queryMast(upstream: Upstream, telescope: TelescopeId, rows: Parse
   return mastPositions(raw);
 }
 
+/** The internal MAST route's answer: positions as [key, position] pairs. */
+export async function mastPiece(telescope: string, params: URLSearchParams, upstream: Upstream): Promise<InternalAnswer | null> {
+  const programs = params.getAll("p"), targets = params.getAll("t");
+  if ((telescope !== "JWST" && telescope !== "HST") || !programs.length || !targets.length) return null;
+  return answerInternal("telescopes", upstream, MAST_MAX_AGE, async () => [...(await queryMast(upstream, telescope, programs, targets))]);
+}
+
+async function mastFor(internal: Internal, upstream: Upstream, telescope: TelescopeId, rows: ParsedRow[]): Promise<Map<string, Pos>> {
+  if (!rows.length) return new Map();
+  const q = new URLSearchParams();
+  for (const p of [...new Set(rows.map((r) => r.program))].sort()) q.append("p", p);
+  for (const t of [...new Set(rows.map((r) => r.target))].sort()) q.append("t", t);
+  return new Map(await viaInternal<[string, Pos][]>(internal, upstream, `MAST positions (${telescope})`, `${INTERNAL_MAST_PATH}/${telescope}?${q}`));
+}
+
 /** Names worth asking the resolver about: catalog designations and Bayer star names. */
 export function resolvable(target: string): boolean {
   if (/^-[A-Z]{2,4}\d{0,2}-[A-Z]{3}$/.test(target)) return true;
-  return /^(NGC|IC|UGC|UGCA|PGC|ESO|HD|HIP|HR|GJ|LHS|WD|TOI|TIC|KOI|KIC|K2|WASP|HAT-P|HATS|KELT|XO|TRES|COROT|KEPLER|QATAR|TYC|BD|CD|GRW|LP|PSR|SN|LTT|ROSS|WOLF|GLIESE|LSPM|EPIC|GAIA|M|MESSIER|ABELL|MRK|MARKARIAN|ARP|NSV|V\d|AG|TW|AU|GD|EG|HZ|FEIGE|BPM|LDS|PG|SDSS)[- +]?\d/i.test(target);
+  if (/^(ALF|BET|GAM|DEL|EPS|ZET|ETA|TET|IOT|KAP|LAM|KSI|OMI|RHO|SIG|TAU|UPS|PHI|CHI|PSI|OME)-[A-Z]{3}$/.test(target)) return true;
+  return /^(NGC|IC|UGC|UGCA|PGC|ESO|HD|HIP|HR|GJ|LHS|WD|TOI|TIC|KOI|KIC|K2|WASP|HAT-P|HATS|KELT|XO|TRES|COROT|KEPLER|QATAR|TYC|BD|CD|GRW|LP|PSR|SN|LTT|ROSS|WOLF|GLIESE|LSPM|EPIC|GAIA|M|MESSIER|ABELL|MRK|MARKARIAN|ARP|NSV|V\d|AG|TW|AU|GD|EG|HZ|FEIGE|BPM|LDS|PG|SDSS|POX|MCG)[- +]?\d/i.test(target);
 }
 
-/** Sesame text output: "# NAME\t#Q…" then "%J ra dec = …" (or "#! … Nothing found"). */
-export function parseSesame(text: string): Map<string, [number, number]> {
-  const out = new Map<string, [number, number]>();
-  let current: string | null = null;
-  for (const line of text.split(/\r?\n/)) {
-    const head = /^# (.+?)\t#Q/.exec(line);
-    if (head) {
-      current = head[1]!.trim();
-      continue;
-    }
-    const j = /^%J\s+([\d.]+)\s+([+-][\d.]+)/.exec(line);
-    if (j && current && !out.has(current)) {
-      const ra = Number(j[1]), dec = Number(j[2]);
-      if (ra >= 0 && ra < 360 && Math.abs(dec) <= 90) out.set(current, [ra, dec]);
-    }
+/** MAST's name lookup answer: the first match's position, or null if nothing is known by that name. */
+export function parseLookup(raw: unknown): [number, number] | null {
+  const list = (raw as { resolvedCoordinate?: { ra?: unknown; decl?: unknown }[] } | null)?.resolvedCoordinate;
+  if (!Array.isArray(list)) throw new SourceError("parse", "MAST's name lookup returned an unexpected format.");
+  const { ra, decl } = list[0] ?? {};
+  return typeof ra === "number" && typeof decl === "number" && ra >= 0 && ra < 360 && Math.abs(decl) <= 90 ? [ra, decl] : null;
+}
+
+type NamePositions = [string, [number, number] | null][];
+
+/** The internal route's answer: positions for the names in `?n=…&n=…`; names whose lookup failed are left out. */
+export async function namesPiece(params: URLSearchParams, upstream: Upstream): Promise<InternalAnswer | null> {
+  const names = params.getAll("n");
+  if (!names.length || names.length > 40) return null;
+  return answerInternal<NamePositions>("telescopes", upstream, NAMES_MAX_AGE, async () => {
+    const settled = await Promise.allSettled(names.map(async (name): Promise<NamePositions[number]> => {
+      const label = `MAST name lookup (${name})`;
+      const request = { service: "Mast.Name.Lookup", params: { input: name, format: "json" } };
+      try {
+        // Known names take under a second, unknown ones ~11 s (MAST asks several services).
+        return [name, parseLookup(await upstream.json(label, MAST_API, { form: { request: JSON.stringify(request) }, timeoutMs: 20_000 }))];
+      } catch (err) {
+        for (const c of upstream.calls) if (c.name === label) c.ok = false;
+        throw err;
+      }
+    }));
+    return settled.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+  });
+}
+
+/** Group names by a hash of the name, so a group (its cache key) changes only when its own names do. */
+export function nameBuckets(names: string[]): string[][] {
+  const buckets = new Map<number, string[]>();
+  for (const name of [...new Set(names)].sort()) {
+    let h = 0;
+    for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
+    buckets.set(h % NAME_BUCKETS, [...(buckets.get(h % NAME_BUCKETS) ?? []), name]);
   }
-  return out;
+  return [...buckets.values()];
 }
 
-async function querySesame(upstream: Upstream, names: string[]): Promise<Map<string, [number, number]>> {
-  if (!names.length) return new Map();
-  const url = `${SESAME}?${names.map((n) => encodeURIComponent(n)).join("&")}`;
-  return parseSesame(await upstream.text("CDS Sesame name resolver", url, { timeoutMs: 12_000 }));
+/** Look names up, a few groups at a time to go easy on MAST. A failed group is skipped (see viaInternal). */
+async function lookUpNames(internal: Internal, upstream: Upstream, names: string[]): Promise<Map<string, [number, number]>> {
+  const found = new Map<string, [number, number]>();
+  const queue = nameBuckets(names);
+  const worker = async () => {
+    for (let group = queue.shift(); group; group = queue.shift()) {
+      const q = new URLSearchParams(group.map((n) => ["n", n]));
+      const got = await viaInternal<NamePositions>(internal, upstream, "MAST name lookup", `${INTERNAL_NAMES_PATH}?${q}`).catch(() => []);
+      for (const [name, pos] of got) if (pos) found.set(name, pos);
+    }
+  };
+  await Promise.all(Array.from({ length: 8 }, worker));
+  return found;
 }
 
 /** Sun-angle limits: JWST points 85–135° from the Sun; Hubble no closer than 50°. */
@@ -330,9 +391,48 @@ export function sunAngleOk(telescope: TelescopeId, ra: number, dec: number, at: 
 /* One telescope                                                        */
 /* ------------------------------------------------------------------ */
 
+type Internal = (path: string) => Promise<Response>;
+
+/** One weekly report, parsed: its rows near the display window and the time it covers. */
+interface Report {
+  rows: ParsedRow[];
+  coverage: { start: number; end: number };
+}
+
+const displayWindow = (now: number) => ({ from: now - 6 * HOUR, to: addDays(new Date(now), 7).getTime() });
+
+/** The internal route's answer for "jwst/<report file>" or "hst/<timeline file>". */
+export async function stsciReport(path: string, upstream: Upstream, now: number): Promise<InternalAnswer | null> {
+  const jwst = /^jwst\/(\d{8}_report_\d{8}\.txt)$/.exec(path)?.[1];
+  const hst = /^hst\/(timeline_\d{2}_\d{2}_\d{2})$/.exec(path)?.[1];
+  if (!jwst && !hst) return null;
+  return answerInternal<Report>("telescopes", upstream, REPORT_MAX_AGE, async () => {
+    try {
+      if (jwst) {
+        const rows = parseJwst(await upstream.text(`JWST report ${jwst}`, JWST_FILES + jwst, { timeoutMs: 20_000 }));
+        return { rows, coverage: { start: rows[0]!.start, end: Math.max(...rows.map((r) => r.end)) } };
+      }
+      // parseHst keeps a day on either side of the window, more than enough for this answer's cache lifetime.
+      return parseHst(await upstream.text(`Hubble timeline ${hst}`, HST_DIR + hst, { timeoutMs: 20_000 }), displayWindow(now));
+    } catch (err) {
+      // "parse" is how a FormatError travels through the internal route (see loadReport).
+      throw err instanceof FormatError ? new SourceError("parse", err.message) : err;
+    }
+  });
+}
+
+async function loadReport(internal: Internal, upstream: Upstream, name: string, path: string): Promise<Report> {
+  try {
+    return await viaInternal<Report>(internal, upstream, name, `${INTERNAL_STSCI_PATH}/${path}`);
+  } catch (err) {
+    throw err instanceof SourceError && err.kind === "parse" ? new FormatError(err.message) : err;
+  }
+}
+
 async function loadSchedule(
   telescope: TelescopeId,
   upstream: Upstream,
+  internal: Internal,
   now: number,
   windowStart: number,
   windowEnd: number,
@@ -350,11 +450,10 @@ async function loadSchedule(
       const next = reports.filter((r) => Date.parse(`${r.week}T00:00:00Z`) > now).pop();
       const chosen = [current, next].filter((r): r is NonNullable<typeof r> => !!r);
       for (const r of chosen) {
-        const txt = await upstream.text(`JWST report ${r.name}`, r.url, { timeoutMs: 20_000 });
-        const parsed = parseJwst(txt);
-        rows.push(...parsed);
-        covStart = Math.min(covStart, parsed[0]!.start);
-        covEnd = Math.max(covEnd, ...parsed.map((p) => p.end));
+        const parsed = await loadReport(internal, upstream, `JWST report ${r.name}`, `jwst/${r.name}`);
+        rows.push(...parsed.rows);
+        covStart = Math.min(covStart, parsed.coverage.start);
+        covEnd = Math.max(covEnd, parsed.coverage.end);
         sched.files.push({ url: r.url, label: `Week of ${r.week}` });
       }
     } else {
@@ -363,8 +462,7 @@ async function loadSchedule(
       const current = files.find((f) => Date.parse(`${f.date}T00:00:00Z`) <= now);
       const next = files.filter((f) => Date.parse(`${f.date}T00:00:00Z`) > now).pop();
       for (const f of [current, next].filter((x): x is NonNullable<typeof x> => !!x)) {
-        const txt = await upstream.text(`Hubble timeline ${f.name}`, f.url, { timeoutMs: 20_000 });
-        const parsed = parseHst(txt, { from: windowStart, to: windowEnd });
+        const parsed = await loadReport(internal, upstream, `Hubble timeline ${f.name}`, `hst/${f.name}`);
         rows.push(...parsed.rows);
         covStart = Math.min(covStart, parsed.coverage.start);
         covEnd = Math.max(covEnd, parsed.coverage.end);
@@ -394,11 +492,19 @@ async function loadSchedule(
   sched.internalCount = inWindow.filter((r) => r.kind === "internal").length;
   const sky = inWindow.filter((r): r is ParsedRow & { kind: ScheduledObservation["kind"] } => r.kind !== "internal");
 
-  // Positions: MAST → name → Sesame. Lookups are best-effort: a failure leaves positions empty.
+  // Positions: MAST → coordinates in the name → name lookup. Lookups are best-effort: a failure leaves positions empty.
   const fixed = sky.filter((r) => r.kind !== "moving");
   const pos = new Map<string, Pos>();
+  const lookUp = async (targets: string[]) => {
+    const asked = [...new Set(targets.filter(resolvable))].slice(0, 40).map((t) => [t, resolverName(t)] as const);
+    const found = await lookUpNames(internal, upstream, asked.map(([, name]) => name));
+    return new Map(asked.flatMap(([t, name]) => (found.has(name) ? [[t, found.get(name)!] as const] : [])));
+  };
+  // MAST has planned pointings for nearly every Webb target but often nothing for Hubble's, and can take 25 s:
+  // Hubble's names are looked up at the same time instead of afterwards (each is cached for a day anyway).
+  const early = telescope === "HST" ? lookUp(fixed.filter((r) => !positionFromName(r.target)).map((r) => r.target)) : null;
   try {
-    for (const [k, v] of await queryMast(upstream, telescope, fixed)) pos.set(k, v);
+    for (const [k, v] of await mastFor(internal, upstream, telescope, fixed)) pos.set(k, v);
   } catch {
     /* recorded in the upstream log; fall through to the other methods */
   }
@@ -408,19 +514,11 @@ async function loadSchedule(
     const p = positionFromName(r.target);
     if (p) pos.set(k, { ra: p.ra, dec: p.dec, source: "name", approx: p.approx });
   }
-  const unresolved = [...new Set(fixed.filter((r) => !pos.has(key(r.program, r.target)) && resolvable(r.target)).map((r) => r.target))].slice(0, 40);
-  if (unresolved.length) {
-    try {
-      const names = unresolved.map(resolverName);
-      const found = await querySesame(upstream, names);
-      unresolved.forEach((target, i) => {
-        const hit = found.get(names[i]!);
-        if (!hit) return;
-        for (const r of fixed) if (r.target === target) pos.set(key(r.program, r.target), { ra: hit[0], dec: hit[1], source: "sesame", approx: false });
-      });
-    } catch {
-      /* optional */
-    }
+  const open = fixed.filter((r) => !pos.has(key(r.program, r.target)));
+  const looked = await (early ?? lookUp(open.map((r) => r.target)));
+  for (const r of open) {
+    const hit = looked.get(r.target);
+    if (hit) pos.set(key(r.program, r.target), { ra: hit[0], dec: hit[1], source: "lookup", approx: false });
   }
 
   for (const r of sky) {
@@ -457,19 +555,18 @@ const PARAMS = { telescope: oneOf("", "JWST", "HST") };
 export const telescopeSource: SourceModule<"telescopes"> = {
   id: "telescopes",
   title: "Space telescopes",
-  provider: "STScI (JWST & HST schedules), MAST, CDS Sesame",
+  provider: "STScI (JWST & HST schedules), MAST",
   docsUrl: JWST_INDEX,
   maxAge: 3600, // weekly schedules; "now" and "next" are worked out in the browser
   params: PARAMS,
-  async load({ upstream, now, params, noCache }) {
+  async load({ upstream, now, params, noCache, internal }) {
     const t = now.getTime();
-    const windowStart = t - 6 * HOUR;
-    const windowEnd = addDays(now, 7).getTime();
+    const { from: windowStart, to: windowEnd } = displayWindow(t);
     // The browser asks for each telescope separately (in parallel): that keeps each request's
     // CPU time well inside the free plan's limit and isolates one schedule's failure.
     const only = readParams(PARAMS, params).telescope;
     const which: TelescopeId[] = only ? [only] : ["JWST", "HST"];
-    const schedules = await Promise.all(which.map((tel) => loadSchedule(tel, upstream, t, windowStart, windowEnd)));
+    const schedules = await Promise.all(which.map((tel) => loadSchedule(tel, upstream, internal, t, windowStart, windowEnd)));
     if (schedules.every((s) => s.error?.kind === "unreachable")) {
       throw new SourceError("unreachable", `STScI could not be reached: ${schedules[0]!.error!.message}`);
     }

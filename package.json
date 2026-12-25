@@ -40,7 +40,7 @@
     "three": "^0.186.1"
   },
   "allowScripts": {
-    "workerd@1.20261006.1": true,
+    "workerd@1.20261217.1": true,
     "esbuild@0.28.2": true
   }
 }

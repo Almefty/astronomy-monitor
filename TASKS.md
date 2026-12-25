@@ -39,6 +39,21 @@ after ~20 s): saved elements in the browser and, best effort, on the server; tim
 fallback" below). 199 unit tests pass. Server copy not yet verified on Cloudflare.
 **2026-11-01 (v4, PR 3 review fixes):** nine fixes from the maintainer's review, incl. CelesTrak requests in parallel
 (see "PR 3 review fixes" below). 187 unit tests pass.
+**2026-12-25 (checkup):** live site checked after seven weeks: all 8 panels load; two sources had problems (below). Dev-dependency
+security updates (`npm audit fix`: Vite 8.4.6, wrangler 4.176.1, @cloudflare/vite-plugin 1.72.4; 7 findings → 0, none
+were in production dependencies). The CelesTrak tests failed once the fixture was over 7 days old; they now run on a
+fixed date. CelesTrak still times out for some spacecraft (covered by saved orbits).
+**2026-12-25 (positions + CPU):** two fixes found through the Worker's logs (read with the Cloudflare connector).
+- *Hubble positions*: 35 of 55 were missing because CDS (Strasbourg) is down after a security incident (notice on
+  https://cds.unistra.fr/, 7 Dec 2026), and the failed call kept the telescope answer uncached. Its official Sesame
+  mirrors were tried and rejected: CfA stalled for minutes, IDIA took ~4 s per name. Names now go to MAST's own
+  `Mast.Name.Lookup` (SIMBAD, CfA's SIMBAD, NED): < 1 s for known names, ~11 s for unknown ones, cached a day.
+- *CPU*: `gcn` used 20–50 ms and `telescopes` 11–35 ms per request against the free plan's 10 ms (no request was ever
+  stopped). Benchmarks had said 1–4 ms because they ran warm; a rarely visited Worker is always cold. Heavy parsing
+  now runs in internal requests, each with its own budget and cache entry (`worker/lib/internal.ts`).
+  On the preview: mostly 1–10 ms, up to 15 ms right after a deploy (GCN list, Hubble's parent request). 214 tests pass.
+- MAST's position query for Hubble was slow that day (0.3 s to > 60 s for the same request); it still times out at
+  25 s, and the answer is then not cached, so the next refresh asks again.
 
 # Version 4 — Sky tonight (in progress, plan in `docs/plans/sky-tonight.md`)
 

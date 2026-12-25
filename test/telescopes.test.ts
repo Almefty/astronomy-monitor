@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { angularSeparation, formatDec, formatRa, smallCircle, sunPosition } from "../shared/astro";
+import { canonicalApiPath, handleApi } from "../worker/api";
+import type { Env } from "../worker/lib/env";
 import { Upstream } from "../worker/lib/upstream";
 import { classFlux, goesSource, parseFlare, parseFlux } from "../worker/sources/goes";
 import {
@@ -11,7 +13,8 @@ import {
   mergeVisits,
   parseHst,
   parseJwst,
-  parseSesame,
+  nameBuckets,
+  parseLookup,
   resolvable,
   sunAngleOk,
   telescopeSource,
@@ -126,13 +129,13 @@ describe("fixed-width helpers and position lookups", () => {
     expect(() => mastPositions({ status: "ERROR" })).toThrow();
   });
 
-  it("parses Sesame answers and only asks about catalog-like names", () => {
-    const txt = "# NGC 855\t#Q1\n#=Sc=Simbad\n%J 33.51505000 +27.87717222 = 02 14 03.612  +27 52 37.82\n# bogus\t#Q1\n#! *** Nothing found ***\n";
-    const r = parseSesame(txt);
-    expect(r.get("NGC 855")).toEqual([33.51505, 27.87717222]);
-    expect(r.has("bogus")).toBe(false);
-    for (const n of ["NGC-855", "TOI-1774", "GRW+70D5824", "-KSI01-CMA", "HD207129", "UGC8882"]) expect(resolvable(n)).toBe(true);
-    for (const n of ["Bubble", "East_Lobe", "catalog_gds_all_v6", "runaway_star", "PAR617"]) expect(resolvable(n)).toBe(false);
+  it("parses name lookups and only asks about catalog-like names", () => {
+    // Real answers (2026-12-25), shortened; an unknown name gives an empty list.
+    expect(parseLookup({ resolvedCoordinate: [{ ra: 201.433579, decl: -29.833678, canonicalName: "NGC  5135", resolver: "SIMBAD" }], status: "" })).toEqual([201.433579, -29.833678]);
+    expect(parseLookup({ resolvedCoordinate: [], status: "" })).toBeNull();
+    expect(() => parseLookup({ status: "ERROR", msg: "down" })).toThrow();
+    for (const n of ["NGC-855", "TOI-1774", "GRW+70D5824", "-KSI01-CMA", "HD207129", "UGC8882", "TAU-CMA", "POX-52", "MCG-03-34-064"]) expect(resolvable(n)).toBe(true);
+    for (const n of ["Bubble", "East_Lobe", "catalog_gds_all_v6", "runaway_star", "PAR617", "PA30-SE", "UVIS-HOST"]) expect(resolvable(n)).toBe(false);
   });
 
   it("checks positions against the telescopes' Sun-angle limits", () => {
@@ -162,10 +165,9 @@ describe("telescope source end-to-end (mocked network)", () => {
         expect(req.params.filters.find((f: { paramName: string }) => f.paramName === "calib_level").values).toEqual([-1]);
         return Response.json({ status: "COMPLETE", data: [{ proposal_id: "10674", target_name: "Kepler-89", s_ra: 297.33306, s_dec: 41.89111, calib_level: -1 }] });
       }
-      if (url.includes("sesame")) return new Response("");
       return new Response("nope", { status: 404 });
     });
-    const data = await telescopeSource.load({ env: {} as never, upstream: new Upstream(), params: new URLSearchParams(), now: new Date("2026-10-14T00:00:00Z"), notices: [], noCache: () => {}, cacheFor: () => {}, internal: () => Promise.reject(new Error("no internal routes")) });
+    const data = await telescopeSource.load({ env: {} as never, upstream: new Upstream(), params: new URLSearchParams(), now: new Date("2026-10-14T00:00:00Z"), notices: [], noCache: () => {}, cacheFor: () => {}, internal: (path) => handleApi(new Request(`https://example.test${path}`), {} as Env) });
     const [jwst, hst] = data.schedules;
     expect(jwst!.error).toBeNull();
     const kepler = jwst!.observations.find((o) => o.target === "Kepler-89")!;
@@ -174,6 +176,88 @@ describe("telescope source end-to-end (mocked network)", () => {
     expect(named).toMatchObject({ posSource: "name", posApprox: true });
     expect(hst!.error?.kind).toBe("format");
     expect(hst!.observations).toEqual([]);
+  });
+});
+
+describe("telescope source through the API (mocked network)", () => {
+  const env = { APP_ENV: "production" } as Env;
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  /** STScI works; `lookup` answers name lookups, `mast` the position query. Returns the names asked for. */
+  function stub(lookup: (name: string) => Response, mast: () => Response = () => Response.json({ data: [] })): string[] {
+    const asked: string[] = [];
+    vi.useFakeTimers({ now: new Date("2026-10-12T02:00:00Z"), toFake: ["Date"] });
+    vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input instanceof Request ? input.url : input));
+      if (url.host === "mast.stsci.edu") {
+        const req = JSON.parse(new URLSearchParams(String(init?.body)).get("request")!);
+        if (req.service !== "Mast.Name.Lookup") return mast();
+        asked.push(req.params.input);
+        return lookup(req.params.input);
+      }
+      if (url.pathname.endsWith("/weekly_timeline/")) return new Response('<a href="timeline_10_12_26">');
+      // One internal target becomes a catalog name to look up.
+      if (url.pathname.endsWith("timeline_10_12_26")) return new Response(HST.replace("DARK    ", "NGC-5135"));
+      return new Response("nope", { status: 404 });
+    });
+    return asked;
+  }
+  const found = () => Response.json({ resolvedCoordinate: [{ ra: 330.5, decl: 10.25 }], status: "" });
+  const unknown = () => Response.json({ resolvedCoordinate: [], status: "" });
+  const get = async () => {
+    const res = await handleApi(new Request("https://example.test/api/sources/telescopes?telescope=HST"), env);
+    const body = (await res.json()) as { data: { schedules: { error: unknown; observations: { target: string; ra: number | null; posSource: string | null }[] }[] } };
+    return { cc: res.headers.get("cache-control"), sched: body.data.schedules[0]!, target: body.data.schedules[0]!.observations.find((o) => o.target === "NGC-5135")! };
+  };
+
+  it("looks catalog names up at MAST and caches the result", async () => {
+    const asked = stub(found);
+    const r = await get();
+    expect(asked).toContain("NGC 5135");
+    expect(r.sched.error).toBeNull();
+    expect(r.target).toMatchObject({ ra: 330.5, posSource: "lookup" });
+    expect(r.cc).toBe("public, max-age=3600");
+  });
+
+  it("treats an unknown name as an answer, but doesn't cache a failed lookup or position query", async () => {
+    stub(unknown);
+    let r = await get();
+    expect(r.target.posSource).toBeNull();
+    expect(r.cc).toBe("public, max-age=3600");
+    for (const bad of [() => new Response("down", { status: 503 }), () => Response.json({ status: "ERROR" })]) {
+      stub(bad);
+      r = await get();
+      expect(r.target.posSource).toBeNull(); // still listed
+      expect(r.cc).toBe("no-store");
+      stub(found, bad);
+      r = await get();
+      expect(r.target.posSource).toBe("lookup");
+      expect(r.cc).toBe("no-store");
+    }
+  });
+
+  it("answers internal routes only for well-formed requests and never forwards them", async () => {
+    stub(unknown);
+    for (const p of ["stsci/hst/../../x", "stsci/hst/timeline_1", "stsci/jwst/x.txt", "mast/HST", "mast/XMM?p=1&t=A", "names"]) {
+      expect((await handleApi(new Request(`https://example.test/api/internal/${p}`), env)).status).toBe(404);
+    }
+    const ok = await handleApi(new Request("https://example.test/api/internal/stsci/hst/timeline_10_12_26"), env);
+    expect(ok.headers.get("cache-control")).toBe("public, max-age=3600");
+    const names = await handleApi(new Request("https://example.test/api/internal/names?n=NGC%205135"), env);
+    expect(names.headers.get("cache-control")).toBe("public, max-age=86400");
+    for (const p of ["stsci/hst/timeline_10_12_26", "names?n=A"]) expect(canonicalApiPath(new URL(`https://example.test/api/internal/${p}`))).toBeNull();
+  });
+
+  it("groups names so that a new name changes only its own group", () => {
+    const names = Array.from({ length: 40 }, (_, i) => `NGC ${1000 + i * 37}`);
+    const a = nameBuckets(names), b = nameBuckets([...names, "HD 110067"]);
+    expect(a.length).toBeLessThanOrEqual(20);
+    expect(a.flat().sort()).toEqual([...names].sort());
+    const keys = new Set(a.map(String));
+    expect(b.filter((g) => !keys.has(String(g))).length).toBe(1);
   });
 });
 
