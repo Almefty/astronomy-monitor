@@ -39,6 +39,11 @@ after ~20 s): saved elements in the browser and, best effort, on the server; tim
 fallback" below). 199 unit tests pass. Server copy not yet verified on Cloudflare.
 **2026-11-01 (v4, PR 3 review fixes):** nine fixes from the maintainer's review, incl. CelesTrak requests in parallel
 (see "PR 3 review fixes" below). 187 unit tests pass.
+**2026-12-25 (checkup):** live site checked after seven weeks: all 8 panels load; two sources had problems (below). Dev-dependency
+security updates (`npm audit fix`: Vite 8.4.6, wrangler 4.176.1, @cloudflare/vite-plugin 1.72.4; 7 findings → 0, none
+were in production dependencies). The CelesTrak tests failed once the fixture was over 7 days old; they now run on a
+fixed date. Open: CDS Sesame answered HTTP 525 from Cloudflare on 3 of 3 tries (35 of 55 Hubble observations without a
+position, and the telescope answer is `no-store` meanwhile); CelesTrak still times out for some spacecraft.
 
 # Version 4 — Sky tonight (in progress, plan in `docs/plans/sky-tonight.md`)
 
