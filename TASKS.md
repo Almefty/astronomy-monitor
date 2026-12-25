@@ -51,6 +51,7 @@ fixed date. CelesTrak still times out for some spacecraft (covered by saved orbi
 - *CPU*: `gcn` used 20–50 ms and `telescopes` 11–35 ms per request against the free plan's 10 ms (no request was ever
   stopped). Benchmarks had said 1–4 ms because they ran warm; a rarely visited Worker is always cold. Heavy parsing
   now runs in internal requests, each with its own budget and cache entry (`worker/lib/internal.ts`).
+  On the preview: mostly 1–10 ms, up to 15 ms right after a deploy (GCN list, Hubble's parent request). 214 tests pass.
 - MAST's position query for Hubble was slow that day (0.3 s to > 60 s for the same request); it still times out at
   25 s, and the answer is then not cached, so the next refresh asks again.
 

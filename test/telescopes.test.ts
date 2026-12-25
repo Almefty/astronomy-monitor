@@ -134,8 +134,8 @@ describe("fixed-width helpers and position lookups", () => {
     expect(parseLookup({ resolvedCoordinate: [{ ra: 201.433579, decl: -29.833678, canonicalName: "NGC  5135", resolver: "SIMBAD" }], status: "" })).toEqual([201.433579, -29.833678]);
     expect(parseLookup({ resolvedCoordinate: [], status: "" })).toBeNull();
     expect(() => parseLookup({ status: "ERROR", msg: "down" })).toThrow();
-    for (const n of ["NGC-855", "TOI-1774", "GRW+70D5824", "-KSI01-CMA", "HD207129", "UGC8882"]) expect(resolvable(n)).toBe(true);
-    for (const n of ["Bubble", "East_Lobe", "catalog_gds_all_v6", "runaway_star", "PAR617"]) expect(resolvable(n)).toBe(false);
+    for (const n of ["NGC-855", "TOI-1774", "GRW+70D5824", "-KSI01-CMA", "HD207129", "UGC8882", "TAU-CMA", "POX-52", "MCG-03-34-064"]) expect(resolvable(n)).toBe(true);
+    for (const n of ["Bubble", "East_Lobe", "catalog_gds_all_v6", "runaway_star", "PAR617", "PA30-SE", "UVIS-HOST"]) expect(resolvable(n)).toBe(false);
   });
 
   it("checks positions against the telescopes' Sun-angle limits", () => {

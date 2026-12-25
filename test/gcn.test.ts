@@ -133,6 +133,8 @@ describe("coordinates in target names", () => {
     expect(resolverName("-KSI01-CMA")).toBe("ksi01 Cma");
     expect(resolverName("GRW+70D5824")).toBe("GRW +70 5824");
     expect(resolverName("TOI-1774")).toBe("TOI-1774");
+    expect(resolverName("TAU-CMA")).toBe("TAU CMA");
+    expect(resolverName("POX-52")).toBe("POX 52");
   });
 });
 

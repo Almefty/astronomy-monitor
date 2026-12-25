@@ -320,7 +320,8 @@ async function mastFor(internal: Internal, upstream: Upstream, telescope: Telesc
 /** Names worth asking the resolver about: catalog designations and Bayer star names. */
 export function resolvable(target: string): boolean {
   if (/^-[A-Z]{2,4}\d{0,2}-[A-Z]{3}$/.test(target)) return true;
-  return /^(NGC|IC|UGC|UGCA|PGC|ESO|HD|HIP|HR|GJ|LHS|WD|TOI|TIC|KOI|KIC|K2|WASP|HAT-P|HATS|KELT|XO|TRES|COROT|KEPLER|QATAR|TYC|BD|CD|GRW|LP|PSR|SN|LTT|ROSS|WOLF|GLIESE|LSPM|EPIC|GAIA|M|MESSIER|ABELL|MRK|MARKARIAN|ARP|NSV|V\d|AG|TW|AU|GD|EG|HZ|FEIGE|BPM|LDS|PG|SDSS)[- +]?\d/i.test(target);
+  if (/^(ALF|BET|GAM|DEL|EPS|ZET|ETA|TET|IOT|KAP|LAM|KSI|OMI|RHO|SIG|TAU|UPS|PHI|CHI|PSI|OME)-[A-Z]{3}$/.test(target)) return true;
+  return /^(NGC|IC|UGC|UGCA|PGC|ESO|HD|HIP|HR|GJ|LHS|WD|TOI|TIC|KOI|KIC|K2|WASP|HAT-P|HATS|KELT|XO|TRES|COROT|KEPLER|QATAR|TYC|BD|CD|GRW|LP|PSR|SN|LTT|ROSS|WOLF|GLIESE|LSPM|EPIC|GAIA|M|MESSIER|ABELL|MRK|MARKARIAN|ARP|NSV|V\d|AG|TW|AU|GD|EG|HZ|FEIGE|BPM|LDS|PG|SDSS|POX|MCG)[- +]?\d/i.test(target);
 }
 
 /** MAST's name lookup answer: the first match's position, or null if nothing is known by that name. */
@@ -494,6 +495,14 @@ async function loadSchedule(
   // Positions: MAST → coordinates in the name → name lookup. Lookups are best-effort: a failure leaves positions empty.
   const fixed = sky.filter((r) => r.kind !== "moving");
   const pos = new Map<string, Pos>();
+  const lookUp = async (targets: string[]) => {
+    const asked = [...new Set(targets.filter(resolvable))].slice(0, 40).map((t) => [t, resolverName(t)] as const);
+    const found = await lookUpNames(internal, upstream, asked.map(([, name]) => name));
+    return new Map(asked.flatMap(([t, name]) => (found.has(name) ? [[t, found.get(name)!] as const] : [])));
+  };
+  // MAST has planned pointings for nearly every Webb target but often nothing for Hubble's, and can take 25 s:
+  // Hubble's names are looked up at the same time instead of afterwards (each is cached for a day anyway).
+  const early = telescope === "HST" ? lookUp(fixed.filter((r) => !positionFromName(r.target)).map((r) => r.target)) : null;
   try {
     for (const [k, v] of await mastFor(internal, upstream, telescope, fixed)) pos.set(k, v);
   } catch {
@@ -505,15 +514,11 @@ async function loadSchedule(
     const p = positionFromName(r.target);
     if (p) pos.set(k, { ra: p.ra, dec: p.dec, source: "name", approx: p.approx });
   }
-  const unresolved = [...new Set(fixed.filter((r) => !pos.has(key(r.program, r.target)) && resolvable(r.target)).map((r) => r.target))].slice(0, 40);
-  if (unresolved.length) {
-    const names = unresolved.map(resolverName);
-    const found = await lookUpNames(internal, upstream, names);
-    unresolved.forEach((target, i) => {
-      const hit = found.get(names[i]!);
-      if (!hit) return;
-      for (const r of fixed) if (r.target === target) pos.set(key(r.program, r.target), { ra: hit[0], dec: hit[1], source: "lookup", approx: false });
-    });
+  const open = fixed.filter((r) => !pos.has(key(r.program, r.target)));
+  const looked = await (early ?? lookUp(open.map((r) => r.target)));
+  for (const r of open) {
+    const hit = looked.get(r.target);
+    if (hit) pos.set(key(r.program, r.target), { ra: hit[0], dec: hit[1], source: "lookup", approx: false });
   }
 
   for (const r of sky) {
