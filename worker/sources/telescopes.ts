@@ -302,7 +302,7 @@ async function queryMast(upstream: Upstream, telescope: TelescopeId, programs: s
   // JWST: planned observations (calibration level −1) carry the scheduled pointing.
   if (telescope === "JWST") filters.push({ paramName: "calib_level", values: [-1] });
   const request = { service: "Mast.Caom.Filtered", format: "json", pagesize: 5000, page: 1, params: { columns: "proposal_id,target_name,s_ra,s_dec,calib_level", filters } };
-  const raw = await upstream.json(`MAST positions (${telescope})`, MAST_API, { form: { request: JSON.stringify(request) }, timeoutMs: 25_000 });
+  const raw = await upstream.json(`MAST positions (${telescope})`, MAST_API, { form: { request: JSON.stringify(request) }, timeoutMs: 40_000 });
   return mastPositions(raw);
 }
 
@@ -354,13 +354,14 @@ async function querySesame(upstream: Upstream, names: string[]): Promise<Map<str
   for (const { host, url } of SESAME_SERVERS) {
     const at = upstream.calls.length;
     try {
-      const text = await upstream.text(`CDS Sesame name resolver (${host})`, `${url}?${query}`, { timeoutMs: 8_000 });
-      if (!/^# .+\t#Q/m.test(text)) throw new SourceError("parse", `CDS Sesame (${host}) returned an unexpected format.`);
+      const text = await upstream.text(`CDS Sesame name resolver (${host})`, `${url}?${query}`, { timeoutMs: 15_000 });
+      if (!/^# .+\t#Q/m.test(text)) throw new SourceError("parse", `CDS Sesame (${host}) returned an unexpected format (starts with ${JSON.stringify(text.slice(0, 300))}).`);
       // The answer is complete, so the servers that failed before this one don't make it a partial one.
       for (const c of failed) c.recovered = true;
       return parseSesame(text);
     } catch (err) {
       error = err;
+      console.warn(`[telescopes] ${(err as Error).message}`);
       const call = upstream.calls[at];
       if (call) {
         call.ok = false;
